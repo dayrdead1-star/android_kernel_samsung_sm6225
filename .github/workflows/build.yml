@@ -1,19 +1,177 @@
-name: Restore ProjectZesT naming
-on: workflow_dispatch
+name: Build ProjectZesT Kernel (Galaxy A23)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Kernel variant to build"
+        type: choice
+        default: "all"
+        options:
+          - all
+          - root
+          - nonroot
+      thinlto:
+        description: "Enable Clang ThinLTO"
+        type: boolean
+        default: false
+      publish_release:
+        description: "Upload boot.img & AnyKernel3 zips to GitHub Release"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Custom release tag (leave empty for auto date tag)"
+        type: string
+        default: ""
+
 permissions:
   contents: write
+
 jobs:
-  fix:
+  prepare-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      tag: ${{ steps.set-tag.outputs.tag }}
+    steps:
+      - name: Compute build matrix
+        id: set-matrix
+        run: |
+          if [ "${{ inputs.variant }}" = "all" ] || [ -z "${{ inputs.variant }}" ]; then
+            echo 'matrix={"variant":["root","nonroot"]}' >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix={\"variant\":[\"${{ inputs.variant }}\"]}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compute release tag
+        id: set-tag
+        run: |
+          if [ -n "${{ inputs.release_tag }}" ]; then
+            echo "tag=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=ProjectZesT-a23-$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: prepare-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
+
+    steps:
+      - name: Checkout ProjectZesT Kernel
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio flex \
+            libelf-dev libssl-dev python3 wget zstd zip xz-utils \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Cache Neutron Clang 26052026
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/neutron-clang
+          key: neutron-clang-26052026
+
+      - name: Download & extract Neutron Clang 26052026
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p neutron-clang
+          wget -q https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/26052026/neutron-clang-26052026.tar.zst
+          tar --zstd -xf neutron-clang-26052026.tar.zst -C neutron-clang
+          rm -f neutron-clang-26052026.tar.zst
+
+      - name: Clone AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+
+      - name: Build ProjectZesT (${{ matrix.variant }})
+        run: |
+          ARGS=""
+          case "${{ matrix.variant }}" in
+            root)    ARGS="--root" ;;
+            nonroot) ARGS="--nonroot" ;;
+          esac
+          if [ "${{ inputs.thinlto }}" = "true" ]; then
+            ARGS="$ARGS --thinlto"
+          fi
+          python3 build.py $ARGS \
+            --clang-dir "${{ github.workspace }}/neutron-clang" \
+            --pack-boot \
+            --pack-dtbo \
+            --ak3 \
+            --clean
+
+      - name: Upload build artifacts (${{ matrix.variant }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: projectzest-${{ matrix.variant }}
+          path: |
+            dist/boot.img
+            dist/dtbo.img
+            dist/ProjectZesT-a23-*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [prepare-matrix, build]
+    if: ${{ inputs.publish_release != false }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Restore original build.py and names
+      - name: Download all variant artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: raw-artifacts
+
+      - name: Assemble single release directory
         run: |
-          git fetch --depth=1 https://github.com/blxyzY/android_kernel_samsung_sm6225.git fe812a02b375e2c63c4fd87984fa265b6ffbe223
-          git checkout FETCH_HEAD -- build.py
-          sed -i 's/CONFIG_LOCALVERSION="-Mantegh-Mandan"/CONFIG_LOCALVERSION="-ZestUI"/' arch/arm64/configs/a23_eur_open_defconfig
-          git config user.name "github-actions"
-          git config user.email "github-actions@users.noreply.github.com"
-          git add -A
-          git commit -m "Restore ProjectZesT naming"
-          git push origin HEAD:master
+          mkdir -p release-files
+          # Collect all AnyKernel3 zips (each uniquely named per variant)
+          find raw-artifacts -name "ProjectZesT-a23-*.zip" -exec cp {} release-files/ \;
+          # Pick exact boot.img & dtbo.img (prefer root when building all, else whichever variant was built)
+          for pref in projectzest-root projectzest-nonroot; do
+            if [ -f "raw-artifacts/${pref}/boot.img" ]; then
+              cp "raw-artifacts/${pref}/boot.img" release-files/boot.img
+              cp "raw-artifacts/${pref}/dtbo.img" release-files/dtbo.img
+              break
+            fi
+          done
+          cd release-files
+          sha256sum boot.img dtbo.img ProjectZesT-a23-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish single GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-matrix.outputs.tag }}
+          name: "ProjectZesT Kernel Galaxy A23 — ${{ needs.prepare-matrix.outputs.tag }}"
+          draft: false
+          prerelease: false
+          body: |
+            ## ProjectZesT Kernel for Samsung Galaxy A23 (SM-A235F/M/N - sm6225)
+
+            **Toolchain:** Neutron Clang `26052026` (`LLVM=1 LLVM_IAS=1`)
+            **Branch:** `${{ github.ref_name }}`
+            **Commit:** `${{ github.sha }}`
+            **ThinLTO:** `${{ inputs.thinlto }}`
+
+            ### Included Variants
+            - `root` — ReSukiSU + SUSFS + 300Hz Battery-Balanced / 90Hz GPU Rendering Boost + TCP BBR
+            - `nonroot` — Clean stock SELinux + 300Hz Battery-Balanced / 90Hz GPU Rendering Boost + TCP BBR
+
+            ### Files
+            - `boot.img` — Flashable boot image (terpisah, bukan di dalam zip)
+            - `dtbo.img` — Flashable DTBO image (terpisah, bukan di dalam zip)
+            - `ProjectZesT-a23-*.zip` — AnyKernel3 flashable zip (berisi raw `Image` saja)
+            - `SHA256SUMS.txt` — SHA-256 verification checksums
+          files: |
+            release-files/boot.img
+            release-files/dtbo.img
+            release-files/ProjectZesT-a23-*.zip
+            release-files/SHA256SUMS.txt

@@ -1,24 +1,19 @@
-name: Apply SUSFS 2.4.0
+name: Restore ProjectZesT naming
 on: workflow_dispatch
 permissions:
   contents: write
 jobs:
-  sync:
+  fix:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Sync from audited commit
+      - name: Restore original build.py and names
         run: |
-          git config core.fileMode false
-          git fetch --depth=1 https://github.com/ManteghMandan1/A23-4G-KernelSU-Next.git 973a32bef56c4d5231ee58f62d49b1d035650edd
-          git diff --name-only --no-renames --diff-filter=AM HEAD FETCH_HEAD -- . ':!README.md' ':!.github' > /tmp/am.txt
-          git diff --name-only --no-renames --diff-filter=D HEAD FETCH_HEAD -- . ':!.github' > /tmp/del.txt
-          wc -l /tmp/am.txt /tmp/del.txt
-          git checkout -b susfs-2.4.0-ksun
-          xargs -a /tmp/am.txt git checkout FETCH_HEAD --
-          xargs -a /tmp/del.txt git rm -q
+          git fetch --depth=1 https://github.com/blxyzY/android_kernel_samsung_sm6225.git fe812a02b375e2c63c4fd87984fa265b6ffbe223
+          git checkout FETCH_HEAD -- build.py
+          sed -i 's/CONFIG_LOCALVERSION="-Mantegh-Mandan"/CONFIG_LOCALVERSION="-ZestUI"/' arch/arm64/configs/a23_eur_open_defconfig
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
           git add -A
-          git commit -m "SUSFS v2.4.0 + KernelSU-Next (synced from audited commit)"
-          git push origin susfs-2.4.0-ksun
+          git commit -m "Restore ProjectZesT naming"
+          git push origin HEAD:master
